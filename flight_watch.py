@@ -94,6 +94,8 @@ def search_one_way(cfg: dict, frm: str, to: str, day: date):
 
 
 def collect_quotes(cfg: dict, searcher=search_one_way) -> tuple[list[Quote], list[str]]:
+    if searcher is search_one_way:
+        import fast_flights  # noqa: F401  fail fast on a broken install, not as "blocked"
     start = date.fromisoformat(cfg["window_start"])
     end = date.fromisoformat(cfg["window_end"])
     origin = cfg["origin"]
@@ -120,6 +122,8 @@ def collect_quotes(cfg: dict, searcher=search_one_way) -> tuple[list[Quote], lis
             if r:
                 price, airlines, stops, dep = r
                 quotes.append(Quote(direction, dest, day, price, airlines, stops, dep))
+        except ImportError:
+            raise
         except Exception as e:  # noqa: BLE001
             consecutive += 1
             errors.append(str(e)[:200])
