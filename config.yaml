@@ -1,0 +1,48 @@
+# ===== הגדרות מעקב מחירי טיסות =====
+
+origin: TLV            # שדה יציאה
+
+# חלון הנסיעה: יציאה וחזרה בתוך הטווח הזה (כולל)
+window_start: "2027-02-08"
+window_end:   "2027-02-28"
+
+# אורך טיול בלילות (מינימום ומקסימום)
+min_nights: 3
+max_nights: 7
+
+adults: 1              # המחיר מוצג לאדם אחד. שנה ל-2 כדי לקבל מחיר כולל לזוג
+currency: ILS
+max_stops: 0           # 0 = טיסות ישירות בלבד. 1 = עד עצירה אחת
+
+# יעדים. code = קוד שדה התעופה (IATA)
+destinations:
+  - {code: PRG, name: "פראג"}
+  - {code: BUD, name: "בודפשט"}
+  - {code: WAW, name: "ורשה"}
+  - {code: FCO, name: "רומא"}
+  - {code: MXP, name: "מילאנו (מלפנסה)"}
+  - {code: BGY, name: "מילאנו (ברגמו)"}
+  - {code: VCE, name: "ונציה"}
+  - {code: NAP, name: "נאפולי"}
+  - {code: VIE, name: "וינה"}
+  - {code: BER, name: "ברלין"}
+  - {code: CDG, name: "פריז"}
+  - {code: AMS, name: "אמסטרדם"}
+  - {code: BCN, name: "ברצלונה"}
+  - {code: ATH, name: "אתונה"}
+
+# ===== מתי לשלוח התראה =====
+alert:
+  # התראה כשהמחיר הטוב ביותר (הלוך+חזור) נמוך ב-X% מהחציון של 30 הבדיקות האחרונות
+  drop_pct: 20
+  min_history: 5        # כמה ימי היסטוריה צריך לפני שמשווים לחציון
+  # התראה בכל מקרה אם המחיר (הלוך+חזור, לאדם) מתחת לסף הזה. 0 = כבוי
+  absolute_max_price: 600
+  # לא לשלוח שוב על אותו יעד, אלא אם המחיר ירד בעוד X% מההתראה הקודמת
+  realert_drop_pct: 5
+
+# ===== חיפוש עדין כדי לא להיחסם =====
+scraping:
+  delay_min_sec: 3
+  delay_max_sec: 7
+  max_consecutive_errors: 6   # עוצר את הריצה ומתריע אם Google חוסם
