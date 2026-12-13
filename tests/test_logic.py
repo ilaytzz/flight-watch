@@ -60,3 +60,51 @@ def test_blocked(tmp_path):
     fw.run(CFG, con, searcher=broken, run_date="2026-12-10",
            notify=lambda t, d=False: sent.append(t))
     assert len(sent) == 1 and "לא הצליח" in sent[0]
+
+
+def test_isolated_errors_do_not_back_off(monkeypatch):
+    """One failed search now and then must not cost a long sleep."""
+    slept = []
+    monkeypatch.setattr(fw.time, "sleep", lambda s: slept.append(s))
+    n = [0]
+
+    def flaky(cfg, frm, to, day):
+        n[0] += 1
+        if n[0] % 5 == 0:  # every 5th search fails, never twice in a row
+            raise TypeError("odd page")
+        return 400, "El Al", 0, "08:30"
+
+    quotes, errors = fw.collect_quotes(CFG, flaky)
+    assert len(errors) > 50 and len(quotes) > 300
+    assert slept == []  # no back-off at all for isolated errors
+
+
+def test_repeated_errors_back_off_capped(monkeypatch):
+    slept = []
+    monkeypatch.setattr(fw.time, "sleep", lambda s: slept.append(s))
+    cfg = dict(CFG, scraping={"max_consecutive_errors": 10})
+
+    def broken(cfg, frm, to, day):
+        raise fw.BlockedError("captcha page")
+
+    quotes, errors = fw.collect_quotes(cfg, broken)
+    assert quotes == [] and "probably blocked" in errors[-1]
+    assert slept and max(slept) <= 90
+
+
+def test_time_budget_saves_partial_results(tmp_path, monkeypatch):
+    """When time runs out the run stops early but still saves what it found."""
+    clock = [0.0]
+    monkeypatch.setattr(fw.time, "monotonic", lambda: clock[0])
+    base = make_searcher()
+
+    def slow(cfg, frm, to, day):
+        clock[0] += 60  # each search "takes" a minute
+        return base(cfg, frm, to, day)
+
+    cfg = dict(CFG, scraping={"max_minutes": 100})
+    con = fw.db_connect(tmp_path / "p.db")
+    fw.run(cfg, con, searcher=slow, run_date="2026-12-10",
+           notify=lambda t, d=False: None)
+    n = con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0]
+    assert 90 <= n <= 110  # stopped near 100 of 504 searches, and saved them
