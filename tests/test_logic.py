@@ -76,7 +76,8 @@ def test_isolated_errors_do_not_back_off(monkeypatch):
 
     quotes, errors = fw.collect_quotes(CFG, flaky)
     assert len(errors) > 50 and len(quotes) > 300
-    assert slept == []  # no back-off at all for isolated errors
+    # no back-off for isolated errors, only the one pause before the retry pass
+    assert slept == [CFG["scraping"].get("cooldown_sec", 240)]
 
 
 def test_repeated_errors_back_off_capped(monkeypatch):
@@ -89,7 +90,9 @@ def test_repeated_errors_back_off_capped(monkeypatch):
 
     quotes, errors = fw.collect_quotes(cfg, broken)
     assert quotes == [] and "probably blocked" in errors[-1]
-    assert slept and max(slept) <= 90
+    # short capped back-offs plus exactly one longer cool-down, then give up
+    assert slept.count(240) == 1
+    assert max(s for s in slept if s != 240) <= 90
 
 
 def test_time_budget_saves_partial_results(tmp_path, monkeypatch):
@@ -108,3 +111,38 @@ def test_time_budget_saves_partial_results(tmp_path, monkeypatch):
            notify=lambda t, d=False: None)
     n = con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0]
     assert 90 <= n <= 110  # stopped near 100 of 504 searches, and saved them
+
+
+def test_failed_searches_are_retried(monkeypatch):
+    monkeypatch.setattr(fw.time, "sleep", lambda s: None)
+    seen = set()
+
+    def first_time_fails(cfg, frm, to, day):
+        if (frm, to, day) not in seen:
+            seen.add((frm, to, day))
+            if day.day % 4 == 0:
+                raise fw.BlockedError("rate limited")
+        return 400, "El Al", 0, "08:30"
+
+    cfg = dict(CFG, scraping={"max_consecutive_errors": 1000})
+    ok, _ = fw.collect_quotes(cfg, make_searcher())
+    quotes, errors = fw.collect_quotes(cfg, first_time_fails)
+    assert len(errors) > 0 and len(quotes) == len(ok)  # all recovered
+
+
+def test_second_run_same_day_keeps_earlier_prices(tmp_path, monkeypatch):
+    """The 13.12 bug: an evening run blocked after 46 searches replaced the
+    afternoon's 184 prices with 14."""
+    monkeypatch.setattr(fw.time, "sleep", lambda s: None)
+    con = fw.db_connect(tmp_path / "s.db")
+    quiet = lambda t, d=False: None  # noqa: E731
+    fw.run(CFG, con, searcher=make_searcher(), run_date="2026-12-10", notify=quiet)
+    full = con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0]
+    best1 = dict(con.execute("SELECT dest, total FROM best").fetchall())
+
+    def blocked(cfg, frm, to, day):
+        raise fw.BlockedError("captcha page")
+
+    fw.run(CFG, con, searcher=blocked, run_date="2026-12-10", notify=quiet)
+    assert con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0] == full
+    assert dict(con.execute("SELECT dest, total FROM best").fetchall()) == best1

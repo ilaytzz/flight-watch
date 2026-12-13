@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import random
+import re
 import sqlite3
 import statistics
 import sys
@@ -64,8 +65,9 @@ class BlockedError(Exception):
 
 def search_one_way(cfg: dict, frm: str, to: str, day: date):
     """Returns the cheapest flight for one date, or None if no flights."""
-    from fast_flights import (FlightQuery, FlightsNotFound, Passengers,
-                              create_query, get_flights)
+    from fast_flights import FlightQuery, FlightsNotFound, Passengers, create_query
+    from fast_flights.fetcher import fetch_flights_html
+    from fast_flights.parser import parse
 
     q = create_query(
         flights=[FlightQuery(date=day.isoformat(), from_airport=frm, to_airport=to)],
@@ -75,13 +77,18 @@ def search_one_way(cfg: dict, frm: str, to: str, day: date):
         language="en",
         max_stops=cfg.get("max_stops"),
     )
+    html = fetch_flights_html(q)
     try:
-        res = get_flights(q)
+        res = parse(html)
     except FlightsNotFound:
         return None
-    except (AttributeError, IndexError, json.JSONDecodeError) as e:
-        # Page did not contain flight data -> captcha / consent / block page
-        raise BlockedError(f"unexpected page for {frm}->{to} {day}: {e!r}")
+    except (AttributeError, IndexError, TypeError, json.JSONDecodeError) as e:
+        # Page did not contain flight data -> captcha / consent / block page.
+        # Keep the page title so the log shows what Google actually sent.
+        m = re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I)
+        title = (m.group(1).strip()[:80] if m else "no title")
+        raise BlockedError(f"unexpected page for {frm}->{to} {day}: "
+                           f"title={title!r} size={len(html)} ({type(e).__name__})")
 
     if not res:
         return None
@@ -118,36 +125,61 @@ def collect_quotes(cfg: dict, searcher=search_one_way) -> tuple[list[Quote], lis
         tasks += [("ret", d["code"], d["code"], origin, day) for day in ret_days]
     random.shuffle(tasks)  # looks less like a bot than a strict sequence
 
-    quotes, errors, consecutive = [], [], 0
-    for i, (direction, dest, frm, to, day) in enumerate(tasks, 1):
-        try:
-            r = searcher(cfg, frm, to, day)
-            consecutive = 0
-            if r:
-                price, airlines, stops, dep = r
-                quotes.append(Quote(direction, dest, day, price, airlines, stops, dep))
-        except ImportError:
-            raise
-        except Exception as e:  # noqa: BLE001
-            consecutive += 1
-            errors.append(f"{type(e).__name__}: {str(e)[:200]}")
-            if consecutive >= max_err:
-                errors.append(f"stopped after {consecutive} consecutive errors "
-                              f"({i}/{len(tasks)} searches done) - probably blocked")
-                break
-            # a single failed search is usually just an odd page, not a block:
-            # back off only when errors repeat (this used to cost ~50 min a run)
-            if consecutive >= 2:
-                time.sleep(min(20 * consecutive, 90))
-        if searcher is search_one_way:
-            time.sleep(random.uniform(dmin, dmax))
-        if i % 50 == 0:
-            print(f"  {i}/{len(tasks)} searches, {len(quotes)} prices", flush=True)
-        if time.monotonic() > deadline:
-            errors.append(f"time budget reached after {i}/{len(tasks)} searches "
-                          "- saving partial results")
-            print(errors[-1], flush=True)
-            break
+    cooldown = sc.get("cooldown_sec", 240)
+    quotes, errors = [], []
+    failed: list = []
+    stopped = False
+
+    def one_pass(todo, label):
+        nonlocal stopped
+        consecutive = 0
+        for i, task in enumerate(todo, 1):
+            direction, dest, frm, to, day = task
+            try:
+                r = searcher(cfg, frm, to, day)
+                consecutive = 0
+                if r:
+                    price, airlines, stops, dep = r
+                    quotes.append(Quote(direction, dest, day, price, airlines, stops, dep))
+            except ImportError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                consecutive += 1
+                failed.append(task)
+                errors.append(f"{type(e).__name__}: {str(e)[:200]}")
+                if consecutive >= max_err:
+                    errors.append(f"stopped after {consecutive} consecutive errors "
+                                  f"({i}/{len(todo)} {label} done) - probably blocked")
+                    stopped = True
+                    return
+                if consecutive == max(2, max_err // 2):
+                    # errors in a row look like rate limiting: pause for a few
+                    # minutes and let Google cool down instead of giving up
+                    print(f"  {consecutive} errors in a row - cooling down "
+                          f"{cooldown}s", flush=True)
+                    time.sleep(cooldown)
+                elif consecutive >= 2:
+                    time.sleep(min(20 * consecutive, 90))
+            if searcher is search_one_way:
+                time.sleep(random.uniform(dmin, dmax))
+            if i % 50 == 0:
+                print(f"  {i}/{len(todo)} {label}, {len(quotes)} prices", flush=True)
+            if time.monotonic() > deadline:
+                errors.append(f"time budget reached after {i}/{len(todo)} {label} "
+                              "- saving partial results")
+                print(errors[-1], flush=True)
+                stopped = True
+                return
+
+    one_pass(tasks, "searches")
+    # one more try for the searches that failed, after a pause
+    retry, failed = failed, []
+    if retry and not stopped and time.monotonic() + cooldown < deadline:
+        print(f"retrying {len(retry)} failed searches after {cooldown}s", flush=True)
+        time.sleep(cooldown)
+        before = len(quotes)
+        one_pass(retry, "retries")
+        print(f"retry recovered {len(quotes) - before} prices", flush=True)
     kinds = Counter(e.split(":", 1)[0] for e in errors)
     if kinds:
         print("error types:", dict(kinds.most_common()), flush=True)
@@ -209,6 +241,7 @@ def db_connect(path: Path = DB_PATH) -> sqlite3.Connection:
 
 def save_run(con, run_date: str, quotes: list[Quote], best: dict[str, Trip]):
     con.execute("DELETE FROM quotes WHERE run_date=?", (run_date,))
+    con.execute("DELETE FROM best WHERE run_date=?", (run_date,))
     con.executemany(
         "INSERT INTO quotes VALUES (?,?,?,?,?,?,?,?)",
         [(run_date, q.direction, q.dest, q.day.isoformat(), q.price, q.airlines,
@@ -218,6 +251,14 @@ def save_run(con, run_date: str, quotes: list[Quote], best: dict[str, Trip]):
         [(run_date, t.dest, t.total, t.out.day.isoformat(), t.ret.day.isoformat())
          for t in best.values()])
     con.commit()
+
+
+def load_quotes(con, run_date: str) -> list[Quote]:
+    rows = con.execute(
+        "SELECT direction, dest, day, price, airlines, stops, dep_time "
+        "FROM quotes WHERE run_date=?", (run_date,)).fetchall()
+    return [Quote(d, dest, date.fromisoformat(day), p, a, s, t)
+            for d, dest, day, p, a, s, t in rows]
 
 
 def history(con, dest: str, before: str, limit: int = 30) -> list[int]:
@@ -343,6 +384,14 @@ def run(cfg: dict, con, dry_run: bool = False, searcher=search_one_way,
 
     first_run = con.execute("SELECT COUNT(*) FROM best").fetchone()[0] == 0
     quotes, errors = collect_quotes(cfg, searcher)
+    # a second run on the same day must not wipe out the first one's prices:
+    # keep earlier quotes for any flight this run could not get
+    got = {(q.direction, q.dest, q.day) for q in quotes}
+    earlier = [q for q in load_quotes(con, run_date)
+               if (q.direction, q.dest, q.day) not in got]
+    if earlier:
+        print(f"kept {len(earlier)} prices from an earlier run today", flush=True)
+    quotes += earlier
     best = best_trips(cfg, quotes)
     print(f"{len(quotes)} prices, {len(best)} destinations with a trip, {len(errors)} errors")
 
