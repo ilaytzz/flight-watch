@@ -11,7 +11,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150     # script stops itself at ~95 min and saves; this is a safety net
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

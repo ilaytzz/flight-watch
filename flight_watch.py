@@ -22,6 +22,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -102,6 +103,9 @@ def collect_quotes(cfg: dict, searcher=search_one_way) -> tuple[list[Quote], lis
     sc = cfg.get("scraping", {})
     dmin, dmax = sc.get("delay_min_sec", 3), sc.get("delay_max_sec", 7)
     max_err = sc.get("max_consecutive_errors", 6)
+    # stop early and keep what we have, before the GitHub job timeout kills
+    # the run and every price collected so far is lost
+    deadline = time.monotonic() + sc.get("max_minutes", 95) * 60
 
     # outbound can't be on the last days, return can't be on the first days
     min_n = cfg.get("min_nights", 1)
@@ -126,16 +130,29 @@ def collect_quotes(cfg: dict, searcher=search_one_way) -> tuple[list[Quote], lis
             raise
         except Exception as e:  # noqa: BLE001
             consecutive += 1
-            errors.append(str(e)[:200])
+            errors.append(f"{type(e).__name__}: {str(e)[:200]}")
             if consecutive >= max_err:
                 errors.append(f"stopped after {consecutive} consecutive errors "
                               f"({i}/{len(tasks)} searches done) - probably blocked")
                 break
-            time.sleep(30 * consecutive)  # back off
+            # a single failed search is usually just an odd page, not a block:
+            # back off only when errors repeat (this used to cost ~50 min a run)
+            if consecutive >= 2:
+                time.sleep(min(20 * consecutive, 90))
         if searcher is search_one_way:
             time.sleep(random.uniform(dmin, dmax))
         if i % 50 == 0:
             print(f"  {i}/{len(tasks)} searches, {len(quotes)} prices", flush=True)
+        if time.monotonic() > deadline:
+            errors.append(f"time budget reached after {i}/{len(tasks)} searches "
+                          "- saving partial results")
+            print(errors[-1], flush=True)
+            break
+    kinds = Counter(e.split(":", 1)[0] for e in errors)
+    if kinds:
+        print("error types:", dict(kinds.most_common()), flush=True)
+        for e in errors[:5]:
+            print("  e.g.", e, flush=True)
     return quotes, errors
 
 
