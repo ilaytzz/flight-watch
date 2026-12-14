@@ -63,10 +63,76 @@ class BlockedError(Exception):
     pass
 
 
+GFLIGHTS_URL = "https://www.google.com/travel/flights"
+
+
+class BrowserFetcher:
+    """Loads Google Flights in a real Chromium, one tab reused for all searches.
+
+    Google answers plain HTTP clients from GitHub's servers with a
+    "Verifying..." bot check. A real browser runs that check's JavaScript and
+    keeps the resulting cookies, so later searches go straight through.
+    """
+
+    def __init__(self, headless: bool | None = None):
+        from playwright.sync_api import sync_playwright
+        if headless is None:  # visible browser under xvfb-run, headless otherwise
+            headless = not os.environ.get("DISPLAY")
+        self._pw = sync_playwright().start()
+        self._browser = self._pw.chromium.launch(
+            headless=headless, args=["--disable-blink-features=AutomationControlled"])
+        self._ctx = self._browser.new_context(
+            locale="en-US", timezone_id="Asia/Jerusalem",
+            viewport={"width": 1366, "height": 900})
+        self._page = self._ctx.new_page()
+
+    def fetch(self, params: dict, verify_wait_sec: int = 25) -> str:
+        url = GFLIGHTS_URL + "?" + urllib.parse.urlencode(params)
+        page = self._page
+        page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+        if page.title().startswith("Verifying"):
+            # let the bot check finish and reload into the real results page
+            try:
+                page.wait_for_function(
+                    "!document.title.startsWith('Verifying')",
+                    timeout=verify_wait_sec * 1000)
+                page.wait_for_load_state("domcontentloaded", timeout=30_000)
+            except Exception:  # noqa: BLE001  still verifying -> caller sees a block
+                pass
+        return page.content()
+
+    def close(self):
+        for f in (self._ctx.close, self._browser.close, self._pw.stop):
+            try:
+                f()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+_browser: BrowserFetcher | None = None
+
+
+def fetch_html(cfg: dict, q) -> str:
+    """Page HTML for a query, through a real browser or plain HTTP (config)."""
+    global _browser
+    if cfg.get("scraping", {}).get("engine", "browser") == "browser":
+        if _browser is None:
+            _browser = BrowserFetcher()
+        return _browser.fetch(q.params())
+    from fast_flights.fetcher import fetch_flights_html
+    return fetch_flights_html(q)
+
+
+def close_browser():
+    global _browser
+    if _browser is not None:
+        _browser.close()
+        _browser = None
+
+
 def search_one_way(cfg: dict, frm: str, to: str, day: date):
     """Returns the cheapest flight for one date, or None if no flights."""
     from fast_flights import FlightQuery, FlightsNotFound, Passengers, create_query
-    from fast_flights.fetcher import fetch_flights_html
     from fast_flights.parser import parse
 
     q = create_query(
@@ -77,7 +143,7 @@ def search_one_way(cfg: dict, frm: str, to: str, day: date):
         language="en",
         max_stops=cfg.get("max_stops"),
     )
-    html = fetch_flights_html(q)
+    html = fetch_html(cfg, q)
     try:
         res = parse(html)
     except FlightsNotFound:
@@ -87,6 +153,8 @@ def search_one_way(cfg: dict, frm: str, to: str, day: date):
         # Keep the page title so the log shows what Google actually sent.
         m = re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I)
         title = (m.group(1).strip()[:80] if m else "no title")
+        if "Google Flights" in title and isinstance(e, (TypeError, IndexError)):
+            return None  # real results page with no usable flight (e.g. no direct)
         raise BlockedError(f"unexpected page for {frm}->{to} {day}: "
                            f"title={title!r} size={len(html)} ({type(e).__name__})")
 
@@ -384,6 +452,7 @@ def run(cfg: dict, con, dry_run: bool = False, searcher=search_one_way,
 
     first_run = con.execute("SELECT COUNT(*) FROM best").fetchone()[0] == 0
     quotes, errors = collect_quotes(cfg, searcher)
+    fresh = len(quotes)
     # a second run on the same day must not wipe out the first one's prices:
     # keep earlier quotes for any flight this run could not get
     got = {(q.direction, q.dest, q.day) for q in quotes}
@@ -413,7 +482,7 @@ def run(cfg: dict, con, dry_run: bool = False, searcher=search_one_way,
             record_alerts(con, deals)
     if any("probably blocked" in e for e in errors):
         notify("⚠️ מעקב הטיסות נעצר באמצע כי Google כנראה חוסם. "
-               f"נבדקו {len(quotes)} מחירים בלבד.", dry_run)
+               f"הריצה הביאה {fresh} מחירים (סה״כ להיום: {len(quotes)}).", dry_run)
 
 
 def main():
@@ -429,6 +498,7 @@ def main():
         send_telegram(f"⚠️ מעקב הטיסות נכשל: {e!r}"[:500], args.dry_run)
         raise
     finally:
+        close_browser()
         con.close()
 
 

@@ -146,3 +146,52 @@ def test_second_run_same_day_keeps_earlier_prices(tmp_path, monkeypatch):
     fw.run(CFG, con, searcher=blocked, run_date="2026-12-10", notify=quiet)
     assert con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0] == full
     assert dict(con.execute("SELECT dest, total FROM best").fetchall()) == best1
+
+
+# ------------------------------------------------ real-browser engine (offline)
+def _browser_with_fake_google(pages):
+    """BrowserFetcher whose google.com requests are answered locally."""
+    import pytest
+    try:
+        b = fw.BrowserFetcher(headless=True)
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"no browser here: {e}")
+    calls = []
+
+    def handle(route):
+        calls.append(route.request.url)
+        route.fulfill(status=200, content_type="text/html",
+                      body=pages[min(len(calls), len(pages)) - 1])
+    b._page.route("https://www.google.com/**", handle)
+    return b, calls
+
+
+VERIFY_THEN_OK = """<html><head><title>Verifying...</title></head><body>
+<script>setTimeout(() => location.reload(), 300)</script></body></html>"""
+RESULTS = """<html><head><title>Tel Aviv to Prague | Google Flights</title></head>
+<body>RESULTS-PAGE</body></html>"""
+
+
+def test_browser_waits_out_the_bot_check():
+    b, calls = _browser_with_fake_google([VERIFY_THEN_OK, RESULTS])
+    try:
+        html = b.fetch({"tfs": "x", "hl": "en", "curr": "ILS"}, verify_wait_sec=10)
+        assert "RESULTS-PAGE" in html and len(calls) == 2
+        assert calls[0].startswith(fw.GFLIGHTS_URL + "?tfs=x")
+    finally:
+        b.close()
+
+
+def test_browser_stuck_on_bot_check_is_reported_as_blocked(monkeypatch):
+    stuck = "<html><head><title>Verifying...</title></head><body></body></html>"
+    b, _ = _browser_with_fake_google([stuck])
+    monkeypatch.setattr(fw, "_browser", b)
+    monkeypatch.setattr(b, "fetch", lambda p, verify_wait_sec=25:
+                        fw.BrowserFetcher.fetch(b, p, verify_wait_sec=1))
+    import pytest
+    try:
+        with pytest.raises(fw.BlockedError, match="Verifying"):
+            fw.search_one_way(dict(CFG, scraping={"engine": "browser"}),
+                              "TLV", "PRG", date(2027, 2, 10))
+    finally:
+        fw.close_browser()

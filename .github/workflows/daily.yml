@@ -18,11 +18,15 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      - name: Install Chromium
+        run: |
+          python -m playwright install --with-deps chromium
+          sudo apt-get install -y xvfb
       - name: Check prices
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python flight_watch.py
+        run: xvfb-run -a python flight_watch.py   # visible browser on a virtual screen
       - name: Save history
         if: always()
         run: |

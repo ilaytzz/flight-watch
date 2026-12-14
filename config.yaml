@@ -43,7 +43,8 @@ alert:
 
 # ===== חיפוש עדין כדי לא להיחסם =====
 scraping:
-  delay_min_sec: 3
-  delay_max_sec: 7
+  engine: browser             # browser = Chrome אמיתי (עובר את בדיקת הבוטים של Google). http = הישן
+  delay_min_sec: 2
+  delay_max_sec: 4
   max_consecutive_errors: 6   # עוצר את הריצה ומתריע אם Google חוסם
   max_minutes: 95             # עוצר ושומר את מה שנאסף לפני שה-timeout של GitHub מוחק הכל
