@@ -2,7 +2,7 @@
 
 A daily flight-price tracker that searches flights from Tel Aviv to 14 European cities, works out the cheapest round trip for each destination, keeps a price history, and sends a Telegram alert **only when a price is unusually low**.
 
-It runs by itself every morning on GitHub Actions. You don't need to keep a computer on, and nobody has to check prices by hand.
+It runs by itself every day on GitHub Actions, with a second daily run as a backup in case GitHub delays or skips a scheduled run. You don't need to keep a computer on, and nobody has to check prices by hand.
 
 > 🇮🇱 Hebrew setup guide (Telegram bot, GitHub Secrets, running on Windows): [docs/SETUP.he.md](docs/SETUP.he.md)
 
@@ -22,7 +22,7 @@ It runs by itself every morning on GitHub Actions. You don't need to keep a comp
 ## How it works
 
 ```
-GitHub Actions (cron, daily 06:17 Israel time)
+GitHub Actions (cron: 06:17 Israel time + an 18:17 backup run)
         │
         ▼
 flight_watch.py
