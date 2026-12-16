@@ -1,58 +1,77 @@
-# ✈️ Flight Watch: מעקב יומי אחרי מחירי טיסות מתל אביב לאירופה
+# ✈️ Flight Watch
 
-פעם ביום הכלי בודק ב-Google Flights טיסות הלוך וחזור לכל יעד ולכל תאריך בחלון 8.2–28.2.2027. מתוך התוצאות הוא מרכיב את הטיול הזול ביותר לכל יעד (3–7 לילות), שומר את המחיר בהיסטוריה, ו**שולח הודעת טלגרם רק כשיש דיל**:
-- המחיר נמוך ב-20% ומעלה מהחציון של אותו יעד ב-30 הבדיקות האחרונות, **או**
-- המחיר נמוך מסף קבוע (ברירת מחדל: 600 ₪ הלוך-חזור לאדם).
+A daily flight-price tracker that searches flights from Tel Aviv to 14 European cities, works out the cheapest round trip for each destination, keeps a price history, and sends a Telegram alert **only when a price is unusually low**.
 
-כמה דברים נוספים שכדאי לדעת:
-- ביום הראשון תגיע הודעת סיכום עם המחירים הנוכחיים, כדי שתראה שהכלי עובד.
-- על אותו דיל לא תקבל הודעה פעמיים. הודעה חוזרת על אותו יעד תגיע רק אם המחיר ירד בעוד 5%.
-- אם Google חוסם או שמשהו נכשל, תקבל הודעת אזהרה.
+It runs by itself every morning on GitHub Actions. You don't need to keep a computer on, and nobody has to check prices by hand.
 
-כל ההגדרות (יעדים, תאריכים, מספר לילות, ספים, ישירות בלבד או גם עם עצירה) נמצאות ב-`config.yaml`.
+> 🇮🇱 Hebrew setup guide (Telegram bot, GitHub Secrets, running on Windows): [docs/SETUP.he.md](docs/SETUP.he.md)
 
 ---
 
-## שלב 1: בוט טלגרם (5 דקות)
-1. בטלגרם, פתח צ'אט עם **@BotFather**, שלח `/newbot` ובחר שם. תקבל **token**.
-2. שלח לבוט החדש הודעה כלשהי, למשל "hi".
-3. פתח בדפדפן את הכתובת `https://api.telegram.org/bot<TOKEN>/getUpdates` (במקום `<TOKEN>` שים את ה-token). בתשובה חפש `"chat":{"id":123456789`. המספר הזה הוא ה-**chat id**.
+## What it does
 
-## שלב 2: הרצה אוטומטית ב-GitHub (מומלץ, חינם, לא צריך מחשב דלוק)
-1. צור ב-GitHub ריפו **פרטי** חדש, למשל `flight-watch`.
-2. העלה אליו את כל הקבצים מהתיקייה, **כולל התיקייה `.github`**. הדרך הכי פשוטה היא GitHub Desktop או `git push`, כי בגרירה בדפדפן תיקיות שמתחילות בנקודה לפעמים לא עולות.
-3. בריפו, היכנס ל-**Settings → Secrets and variables → Actions → New repository secret** והוסף שני סודות:
-   - `TELEGRAM_BOT_TOKEN`
-   - `TELEGRAM_CHAT_ID`
-4. בלשונית **Actions** בחר **Daily flight prices** ולחץ **Run workflow** כדי לבדוק שהכול עובד.
-   ריצה לוקחת כ-40 דקות, כי יש השהיה של כמה שניות בין חיפושים כדי לא להיחסם.
-5. מעכשיו הכלי ירוץ לבד כל בוקר בסביבות 06:15.
+- **Searches** one-way prices for every outbound and return date in a travel window, for each destination in `config.yaml`.
+- **Builds round trips** by pairing outbound and return flights that fit the allowed trip length (3–7 nights by default), and keeps the cheapest pair per destination.
+- **Stores history** of every run in SQLite: all quotes, the best trip per destination per day, and the alerts that were sent.
+- **Detects deals** with two rules:
+  - the best price is at least 20% below the **median of the last 30 runs** for that destination, or
+  - the price is under a fixed threshold (600 ILS per person by default).
+- **Avoids alert spam**: it won't send the same deal twice. A destination is only re-alerted if the price drops at least another 5%.
+- **Reports problems**: if searches fail or get blocked, it sends a warning instead of failing silently.
 
-> ריפו פרטי מקבל 2,000 דקות Actions חינם בחודש. ריצה יומית של כ-40 דקות נכנסת בזה.
+## How it works
 
-## חלופה: הרצה מהמחשב בבית (Windows)
-אם Google חוסם את השרתים של GitHub, תקבל הודעת אזהרה. במקרה כזה הרץ את הכלי מהמחשב בבית, כי לכתובת IP ביתית יש סיכוי הרבה יותר קטן להיחסם.
-1. התקן Python 3.12, ואז הרץ בתיקייה: `pip install -r requirements.txt`
-2. ערוך את `run_windows.bat` ושים בו את ה-token וה-chat id.
-3. בדיקה ידנית: `python flight_watch.py --dry-run` מדפיס את המחירים בלי לשלוח הודעה.
-4. **Task Scheduler** → Create Basic Task → Daily → Start a program → בחר את `run_windows.bat`.
-   (המחשב צריך להיות דלוק בשעה שקבעת.)
+```
+GitHub Actions (cron, daily 06:17 Israel time)
+        │
+        ▼
+flight_watch.py
+  1. collect_quotes()   one-way searches, randomized order, delays, retries
+  2. best_trips()       cheapest valid out+return pair per destination
+  3. find_deals()       compare with the 30-run median + fixed threshold
+  4. send_telegram()    deal alert / first-run summary / warnings
+        │
+        ▼
+data/prices.db (SQLite)  committed back to the repo after every run
+```
 
----
+## Engineering details
 
-## שינויים נפוצים ב-`config.yaml`
-| רוצה… | שנה |
-|---|---|
-| מחיר לזוג במקום לאדם | `adults: 2` (וגם את `absolute_max_price` בהתאם) |
-| לכלול טיסות עם עצירה | `max_stops: 1` |
-| טיול ארוך יותר | `max_nights: 10` |
-| להוסיף יעד | שורה ב-`destinations` עם קוד שדה התעופה (למשל `LIS` לליסבון) |
-| פחות או יותר התראות | `drop_pct` (אחוז הירידה) או `absolute_max_price` |
+- **Reliability**
+  - Failed searches go through a retry pass.
+  - Repeated errors trigger a capped back-off, and several consecutive errors stop the run with a warning.
+  - A **time budget** (`max_minutes`) saves partial results before the GitHub job timeout would discard them.
+  - A second run on the same day keeps the earlier run's prices for any flight it couldn't fetch again.
+- **Configurable**: all settings live in `config.yaml`, including destinations, travel window, trip length, passengers, direct flights only or with stops, alert thresholds and request pacing.
+- **Tested offline**: `tests/` runs the full flow against a fake searcher, with no network. The tests cover deal detection, re-alert rules, blocking, back-off, the time budget, retries and same-day merging.
+- **Safe to try**: `--dry-run` searches and prints the results without sending messages or changing alert state.
+- **No secrets in code**: the Telegram token and chat ID come from environment variables, which are GitHub Secrets in CI.
 
-מספר החיפושים בכל ריצה הוא בערך מספר היעדים כפול 36. אם תוסיף הרבה יעדים, הריצה תתארך.
+## Tech stack
 
-## איך זה עובד
-- `fast-flights` שולח בקשת HTTP רגילה ל-Google Flights, בלי להפעיל דפדפן, ומחלץ ממנה את המחירים.
-- סדר החיפושים אקראי, ובין חיפוש לחיפוש יש השהיה של 3–7 שניות. אחרי כמה שגיאות רצופות הכלי עוצר ומתריע.
-- ההיסטוריה נשמרת ב-`data/prices.db` (SQLite), ובגרסת GitHub נשמרת חזרה לריפו אחרי כל ריצה.
-- בדיקות לוגיקה שרצות בלי אינטרנט: `python -m pytest tests`
+Python 3.12 · Playwright (Chromium) · [fast-flights](https://pypi.org/project/fast-flights/) (Google Flights query and parsing) · SQLite · PyYAML · Telegram Bot API · GitHub Actions · pytest
+
+## Run it locally
+
+```bash
+pip install -r requirements.txt
+python -m playwright install chromium
+python flight_watch.py --dry-run          # search and print, no Telegram
+python -m pytest tests                    # offline tests
+```
+
+To get alerts, set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. See the [setup guide](docs/SETUP.he.md).
+
+## Project structure
+
+```
+flight_watch.py              main script (search, trip building, storage, alerts)
+config.yaml                  destinations, dates and alert rules
+tests/test_logic.py          offline tests with a fake searcher
+.github/workflows/daily.yml  daily scheduled run + saving price history
+data/prices.db               price history (SQLite)
+```
+
+## Notes
+
+Built as a personal tool, with AI-assisted development (Claude). This is a personal, low-volume project: searches are paced with delays and a capped number of requests per run.
